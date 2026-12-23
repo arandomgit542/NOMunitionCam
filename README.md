@@ -14,10 +14,10 @@ or when the munition is not getting closer.
 
 INSTALL
 1. Install BepInEx 5 (64-bit) into the Nuclear Option folder and run the game once.
-2. Copy the BepInEx folder from this zip into the Nuclear Option folder.
+2. Copy this folder into Nuclear Option\BepInEx\plugins.
 
 SETTINGS
-Run the game once, then edit BepInEx/config/nomunitioncam.cfg
+Run the game once, then edit BepInEx/config/nomunitioncam.cfg or use ingame settings menu provided by BepInEx
   WatchKey      watch key (default J)
   ToggleMode    true = press to switch on and off, false = hold (default false)
   Opacity       stats panel background, 0 to 1 (default 0.5)
