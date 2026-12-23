@@ -7,3 +7,5 @@ This Mod adds the ability to follow your last fired munition buy holding or togg
 -Includes a stats panel with relevant munitions stats in the bottom left corner opacity can be adjusted (default is 50%) 
 
 -Each stat can be hidden individually the panel size will adjust automatically.
+
+Video demo - https://youtu.be/Cu1lnyH0gD4
