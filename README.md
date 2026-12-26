@@ -1,6 +1,7 @@
 100% AI SLOP WARNING NO HUMAN HANDS HAVE TOUCHED THE CODE
 
 DESCRIPTION
+
 Ride along with your weapons. NOMunitionCam gives you a full screen orbit camera on the munitions you fire,
 with a HUD-style display showing the target, your aircraft, range, time to impact and more.
 
