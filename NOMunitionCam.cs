@@ -7,10 +7,12 @@ using HarmonyLib;
 using NuclearOption.PhysicalHUD.Rendering;
 using UnityEngine;
 using UnityEngine.Rendering;
+using TMPro;
+using UnityEngine.UI;
 
 namespace NOMunitionCam
 {
-    [BepInPlugin("nomunitioncam", "NOMunitionCam", "1.3.0")]
+    [BepInPlugin("nomunitioncam", "NOMunitionCam", "2.0")]
     public class Plugin : BaseUnityPlugin
     {
         internal static ManualLogSource Log;
@@ -22,9 +24,14 @@ namespace NOMunitionCam
                 "Watches the last munition you fired (cockpit view only).");
             MunitionCam.ToggleMode = Config.Bind("Controls", "ToggleMode", false,
                 "false: hold the key to watch. true: press once to watch, press again to return.");
-            MunitionCam.PanelOpacity = Config.Bind("Panel", "Opacity", 0.5f,
-                new ConfigDescription("Stats panel background: 0 is invisible, 1 is solid.",
-                    new AcceptableValueRange<float>(0f, 1f)));
+            MunitionCam.SwapKey = Config.Bind("Controls", "SwapKey", KeyboardShortcut.Empty,
+                "While watching, swaps between your munitions still in flight. Not set by default.");
+            MunitionCam.FollowSubmunitions = Config.Bind("Camera", "FollowSubmunitions", true,
+                "When a cluster munition releases, switch to the first submunition.");
+            MunitionCam.SmoothZoom = Config.Bind("Camera", "SmoothZoom", true,
+                "true: ease out to the impact view. false: jump straight to it.");
+            MunitionCam.Blacklist = Config.Bind("Camera", "Blacklist", "drop tank,fuel,fuel tank",
+                "Munitions whose name contains one of these (comma separated) are never watched.");
             MunitionCam.ImpactSeconds = Config.Bind("Camera", "ImpactSeconds", 1f,
                 new ConfigDescription("How long to stay on the impact while the key is held.",
                     new AcceptableValueRange<float>(0f, 10f)));
@@ -33,20 +40,33 @@ namespace NOMunitionCam
                     new AcceptableValueRange<float>(20f, 100f)));
 
             MunitionCam.ShowPanel = Config.Bind("Panel", "ShowPanel", true,
-                "Show the stats panel. false hides the whole panel, whatever the settings under [Stats] say.");
+                "Show the list of stats. false hides the list only; the boxes and target distance stay.");
+            MunitionCam.ShowTargetBox = Config.Bind("Panel", "ShowTargetBox", true,
+                "Show a red box on the munition's target with the distance under it.");
+            MunitionCam.ShowMunitionBox = Config.Bind("Panel", "ShowMunitionBox", true,
+                "Show a box around the munition. The readings show either way.");
+            GunRoundPatch.Interval = Config.Bind("Guns", "MinSecondsBetweenShots", 1f,
+                new ConfigDescription("A gun's shells are followed when it takes at least this long between shots.",
+                    new AcceptableValueRange<float>(0f, 10f)));
+            GunRoundPatch.Names = Config.Bind("Guns", "AlwaysTrack", "railgun,rail gun",
+                "Guns whose name contains one of these (comma separated) are followed however fast they fire.");
+            MunitionCam.ShowAircraftBox = Config.Bind("Panel", "ShowAircraftBox", true,
+                "Show a purple box on your aircraft with the munition's distance from it underneath.");
             foreach (string stat in MunitionCam.StatNames)
                 MunitionCam.ShowStat[stat] = Config.Bind("Stats", stat, true, "Show '" + stat + "' on the panel.");
 
             var harmony = new Harmony("nomunitioncam");
             harmony.PatchAll(typeof(LaunchPatch));
             harmony.PatchAll(typeof(HudGlowPatch));
+            harmony.PatchAll(typeof(HeadLookPatch));
+            harmony.PatchAll(typeof(GunRoundPatch));
 
             // A separate object, so the camera keeps working whatever happens to the plugin's own object.
             var host = new GameObject("NOMunitionCam");
             DontDestroyOnLoad(host);
             host.hideFlags = HideFlags.HideAndDontSave;
             host.AddComponent<MunitionCam>();
-            Log.LogInfo("NOMunitionCam 1.3.0 loaded.");
+            Log.LogInfo("NOMunitionCam 2.0 loaded.");
         }
     }
 
@@ -57,8 +77,11 @@ namespace NOMunitionCam
         private static void Postfix(Missile __instance)
         {
             Aircraft mine;
-            if (__instance != null && GameManager.GetLocalAircraft(out mine) && mine != null && __instance.owner == mine)
-                MunitionCam.Track(__instance, mine);
+            if (__instance == null || !GameManager.GetLocalAircraft(out mine) || mine == null) return;
+            if (__instance.owner == mine) MunitionCam.Track(__instance, mine);
+            // A submunition belongs to the munition that released it, not to the aircraft.
+            else if (MunitionCam.FollowSubmunitions.Value && __instance.owner is Missile)
+                MunitionCam.TrackSubmunition((Missile)__instance.owner, __instance);
         }
     }
 
@@ -72,20 +95,104 @@ namespace NOMunitionCam
         }
     }
 
+    // Guns do not create munition objects, so heavy shells and rail slugs are picked up from the bullet simulation.
+    [HarmonyPatch(typeof(BulletSim), "AddBullet")]
+    internal static class GunRoundPatch
+    {
+        internal static ConfigEntry<float> Interval;
+        internal static ConfigEntry<string> Names;
+
+        private static readonly AccessTools.FieldRef<BulletSim, Unit> Owner = AccessTools.FieldRefAccess<BulletSim, Unit>("owner");
+        private static readonly AccessTools.FieldRef<BulletSim, Gun> Weapon = AccessTools.FieldRefAccess<BulletSim, Gun>("gun");
+        private static readonly AccessTools.FieldRef<BulletSim, WeaponInfo> Info = AccessTools.FieldRefAccess<BulletSim, WeaponInfo>("weaponInfo");
+        private static readonly AccessTools.FieldRef<BulletSim, List<BulletSim.Bullet>> Bullets =
+            AccessTools.FieldRefAccess<BulletSim, List<BulletSim.Bullet>>("bullets");
+        private static readonly AccessTools.FieldRef<Gun, float> FireInterval = AccessTools.FieldRefAccess<Gun, float>("fireInterval");
+        private static readonly HashSet<string> logged = new HashSet<string>();
+
+        private static void Prefix(BulletSim __instance, ref bool tracer, ref float tracerSize, out Aircraft __state)
+        {
+            __state = null;
+            Aircraft mine;
+            if (!GameManager.GetLocalAircraft(out mine) || mine == null || Owner(__instance) != mine) return;
+            if (!Heavy(__instance) || MunitionCam.Blacklisted(Info(__instance))) return;
+            __state = mine;
+            // Always give a followed round a tracer, or there would be nothing to see.
+            tracer = true;
+            if (tracerSize <= 0f) tracerSize = 1f;
+        }
+
+        private static void Postfix(BulletSim __instance, Aircraft __state)
+        {
+            if (__state == null) return;
+            List<BulletSim.Bullet> bullets = Bullets(__instance);
+            if (bullets.Count > 0) MunitionCam.Track(__instance, bullets[bullets.Count - 1], Info(__instance), __state);
+        }
+
+        private static bool Heavy(BulletSim sim)
+        {
+            WeaponInfo info = Info(sim);
+            Gun gun = Weapon(sim);
+            if (info == null || gun == null) return false;
+
+            string name = (info.weaponName + " " + info.shortName).ToLowerInvariant();
+            bool heavy = FireInterval(gun) >= Interval.Value;
+            foreach (string part in Names.Value.ToLowerInvariant().Split(','))
+                if (part.Trim().Length > 0 && name.Contains(part.Trim())) heavy = true;
+
+            // Listed once in BepInEx/LogOutput.log, to help if a gun is not followed.
+            if (logged.Add(info.weaponName ?? ""))
+                Plugin.Log.LogInfo("Gun '" + info.weaponName + "', " + FireInterval(gun).ToString("0.00")
+                    + " s between shots: " + (heavy ? "followed" : "not followed"));
+            return heavy;
+        }
+    }
+
+    // The mouse moves the orbit while watching, so stop it also turning or zooming the pilot's view.
+    [HarmonyPatch(typeof(CameraCockpitState), "UpdateState")]
+    internal static class HeadLookPatch
+    {
+        private static readonly AccessTools.FieldRef<CameraCockpitState, float> Pan =
+            AccessTools.FieldRefAccess<CameraCockpitState, float>("panView");
+        private static readonly AccessTools.FieldRef<CameraCockpitState, float> Tilt =
+            AccessTools.FieldRefAccess<CameraCockpitState, float>("tiltView");
+        private static readonly AccessTools.FieldRef<CameraCockpitState, float> Zoom =
+            AccessTools.FieldRefAccess<CameraCockpitState, float>("FOVAdjustment");
+
+        private static void Prefix(CameraCockpitState __instance, out Vector3 __state)
+        {
+            __state = new Vector3(Pan(__instance), Tilt(__instance), Zoom(__instance));
+        }
+
+        private static void Postfix(CameraCockpitState __instance, Vector3 __state)
+        {
+            if (!MunitionCam.Watching) return;
+            Pan(__instance) = __state.x;
+            Tilt(__instance) = __state.y;
+            Zoom(__instance) = __state.z;
+        }
+    }
+
     [DefaultExecutionOrder(32000)]
     internal class MunitionCam : MonoBehaviour
     {
         internal static ConfigEntry<KeyboardShortcut> Key;
+        internal static ConfigEntry<KeyboardShortcut> SwapKey;
+        internal static ConfigEntry<bool> FollowSubmunitions;
+        internal static ConfigEntry<bool> SmoothZoom;
+        internal static ConfigEntry<string> Blacklist;
         internal static ConfigEntry<float> ImpactSeconds;
         internal static ConfigEntry<float> FieldOfView;
         internal static ConfigEntry<bool> ToggleMode;
-        internal static ConfigEntry<float> PanelOpacity;
         internal static ConfigEntry<bool> ShowPanel;
+        internal static ConfigEntry<bool> ShowTargetBox;
+        internal static ConfigEntry<bool> ShowAircraftBox;
+        internal static ConfigEntry<bool> ShowMunitionBox;
         // "Name" is the heading; the rest must match the row labels made in ReadStats.
         internal static readonly string[] StatNames =
         {
             "Name", "Status", "Seeker", "Target", "To target", "ETA", "Speed", "Altitude",
-            "From you", "Flight time", "Warhead", "Penetration", "Mass"
+            "From you", "Flight time", "Yield", "Penetration", "Mass"
         };
         internal static readonly Dictionary<string, ConfigEntry<bool>> ShowStat = new Dictionary<string, ConfigEntry<bool>>();
         internal static bool Watching;
@@ -94,6 +201,13 @@ namespace NOMunitionCam
 
         private static Missile latest;
         private static Aircraft launcher;
+        // Set instead of "latest" when the last shot was a gun round.
+        private static BulletSim roundSim;
+        // Everything fired from the current aircraft that can still be swapped to, oldest first.
+        private static readonly List<Shot> shots = new List<Shot>();
+        private static Shot selected;
+        private static BulletSim.Bullet round;
+        private static WeaponInfo roundInfo;
         private static int launchNumber;
 
         private int shownLaunch = -1;
@@ -102,6 +216,11 @@ namespace NOMunitionCam
         private float launchTime;
         private GlobalPosition lastPosition;
         private Vector3 heading = Vector3.forward;
+        private Vector3 flatHeading = Vector3.forward;
+        private float orbitYaw, orbitPitch, zoom = 1f;
+        private float blastYield, easedDistance, easeSpeed;
+        private bool distanceSet;
+        private bool savedMouseSteering;
         private float size = 3f;
 
         private string title = "";
@@ -119,15 +238,131 @@ namespace NOMunitionCam
         private float savedFov;
         private int savedMask;
 
-        private Texture2D panelTexture;
-        private GUIStyle titleStyle, labelStyle, valueStyle;
-        private int styleHeight;
+        private Canvas overlay;
+        private RectTransform[] edges, targetEdges, ownEdges;
+        private Unit targetUnit;
+        private TextMeshProUGUI readingsText, rangeText, ownRangeText;
+
+        // Order and short prefix of the readings beside the box. "To target" goes under the target box instead.
+        private static readonly string[,] Readings =
+        {
+            { "Name", "" }, { "Target", "TGT " }, { "Status", "" }, { "Speed", "SPD " }, { "Altitude", "ALT " },
+            { "ETA", "ETA " }, { "Seeker", "SEEK " }, { "From you", "OWN " }, { "Flight time", "T+ " },
+            { "Yield", "YLD " }, { "Penetration", "PEN " }, { "Mass", "MASS " }
+        };
+
+        private sealed class Shot
+        {
+            internal Missile Missile;
+            internal BulletSim Sim;
+            internal BulletSim.Bullet Round;
+            internal WeaponInfo Info;
+            internal float Launched;
+
+            internal bool Flying()
+            {
+                return Round != null ? Sim != null && Round.active && !Round.impacted : Missile != null && !Missile.disabled;
+            }
+        }
 
         internal static void Track(Missile missile, Aircraft owner)
         {
-            latest = missile;
+            if (!Blacklisted(missile)) Add(new Shot { Missile = missile }, owner);
+        }
+
+        internal static void Track(BulletSim sim, BulletSim.Bullet bullet, WeaponInfo info, Aircraft owner)
+        {
+            Add(new Shot { Sim = sim, Round = bullet, Info = info }, owner);
+        }
+
+        // The first submunition takes its parent's place; the rest find no parent and are ignored.
+        internal static void TrackSubmunition(Missile parent, Missile first)
+        {
+            Shot shot = shots.Find(s => ReferenceEquals(s.Missile, parent));
+            if (shot == null || Blacklisted(first)) return;
+            shot.Missile = first;
+            // Only move the camera if it was on that munition.
+            if (shot == selected) Select(shot);
+        }
+
+        private static bool Blacklisted(Missile missile)
+        {
+            UnitDefinition definition = missile.definition;
+            return Blacklisted(missile.GetWeaponInfo())
+                || Listed(missile.unitName) || definition != null && Listed(definition.unitName);
+        }
+
+        internal static bool Blacklisted(WeaponInfo info)
+        {
+            return info != null && (Listed(info.weaponName) || Listed(info.shortName));
+        }
+
+        private static bool Listed(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            string plain = Plain(name);
+            foreach (string term in Blacklist.Value.Split(','))
+            {
+                string wanted = Plain(term);
+                if (wanted.Length > 0 && plain.Contains(wanted)) return true;
+            }
+            return false;
+        }
+
+        // So that "drop tank" also matches "DropTank" and "Drop-Tank".
+        private static string Plain(string name)
+        {
+            return name.ToLowerInvariant().Replace(" ", "").Replace("-", "").Replace("_", "");
+        }
+
+        private static void Add(Shot shot, Aircraft owner)
+        {
+            if (owner != launcher) shots.Clear();
+            else shots.RemoveAll(s => !s.Flying() && s != selected);
             launcher = owner;
+            shot.Launched = Time.timeSinceLevelLoad;
+            shots.Add(shot);
+            Select(shot);
+        }
+
+        private static void Select(Shot shot)
+        {
+            selected = shot;
+            latest = shot.Missile;
+            roundSim = shot.Sim;
+            round = shot.Round;
+            roundInfo = shot.Info;
             launchNumber++;
+        }
+
+        // The next older munition still in flight, going back round to the newest.
+        private static Shot Next()
+        {
+            int from = shots.IndexOf(selected);
+            for (int step = 1; step <= shots.Count; step++)
+            {
+                Shot shot = shots[((from - step) % shots.Count + shots.Count) % shots.Count];
+                if (shot != selected && shot.Flying()) return shot;
+            }
+            return null;
+        }
+
+        private static bool RoundFlying()
+        {
+            return round != null && roundSim != null && round.active && !round.impacted;
+        }
+
+        private static bool Flying()
+        {
+            return round != null ? RoundFlying() : latest != null && !latest.disabled;
+        }
+
+        private static Vector3 ShotPosition()
+        {
+            if (round == null) return latest.transform.position;
+            // The tracer moves every frame, the simulated position only every physics step.
+            return round.tracer != null ? round.tracer.transform.position
+                : GlobalPositionExtensions.ToLocalPosition(round.position);
         }
 
         private void OnEnable()
@@ -148,8 +383,18 @@ namespace NOMunitionCam
         {
             try
             {
+                if (Watching && GameManager.flightControlsEnabled && Pressed(SwapKey.Value))
+                {
+                    Shot other = Next();
+                    if (other != null) Select(other);
+                }
                 Follow();
-                if (CanWatch()) KeepHudHidden();
+                if (CanWatch())
+                {
+                    KeepHudHidden();
+                    Orbit();
+                    DrawMarker();
+                }
                 else StopWatching();
             }
             catch (Exception e)
@@ -157,6 +402,9 @@ namespace NOMunitionCam
                 Plugin.Log.LogError(e);
                 StopWatching();
                 latest = null;
+                round = null;
+                shots.Clear();
+                selected = null;
                 shownLaunch = launchNumber;
                 impacted = false;
             }
@@ -164,24 +412,63 @@ namespace NOMunitionCam
 
         private void Follow()
         {
+            // Once the impact has been shown, move on to anything else still flying.
+            if (shownLaunch == launchNumber && impacted && Time.time - impactTime > ImpactSeconds.Value)
+            {
+                Shot other = Next();
+                if (other != null) Select(other);
+            }
+
             if (shownLaunch != launchNumber)
             {
                 shownLaunch = launchNumber;
                 impacted = false;
                 nextStats = 0f;
-                if (latest == null) return;
-                launchTime = Time.timeSinceLevelLoad;
-                heading = latest.transform.forward;
-                lastPosition = GlobalPositionExtensions.GlobalPosition(latest.transform);
-                size = MeasureSize(latest);
-                WeaponInfo info = latest.GetWeaponInfo();
-                title = info != null && !string.IsNullOrEmpty(info.weaponName) ? info.weaponName : latest.unitName;
+                if (latest == null && round == null) return;
+                launchTime = selected.Launched;
+                heading = round != null ? round.velocity.normalized : latest.transform.forward;
+                flatHeading = Flatten(heading, flatHeading);
+                orbitYaw = 0f;
+                orbitPitch = 12f;
+                zoom = 1f;
+                distanceSet = false;
+                // Kept here, as the munition may be gone before we have finished showing its impact.
+                blastYield = latest != null ? latest.GetYield() : 0f;
+                if (round != null)
+                {
+                    lastPosition = round.position;
+                    size = 6f;
+                    title = roundInfo != null ? roundInfo.weaponName : "Shell";
+                }
+                else
+                {
+                    lastPosition = GlobalPositionExtensions.GlobalPosition(latest.transform);
+                    size = MeasureSize(latest);
+                    WeaponInfo info = latest.GetWeaponInfo();
+                    title = info != null && !string.IsNullOrEmpty(info.weaponName) ? info.weaponName : latest.unitName;
+                }
                 rows.Clear();
+                targetUnit = null;
             }
 
-            if (impacted || rows.Count == 0 && latest == null) return;
+            if (impacted || rows.Count == 0 && latest == null && round == null) return;
 
-            if (latest != null)
+            if (round != null)
+            {
+                // After a hit the simulated position is the point of impact.
+                lastPosition = RoundFlying() ? GlobalPositionExtensions.ToGlobalPosition(ShotPosition()) : round.position;
+                if (RoundFlying())
+                {
+                    if (round.velocity.sqrMagnitude > 25f) heading = round.velocity.normalized;
+                    flatHeading = Flatten(heading, flatHeading);
+                    if (Time.unscaledTime >= nextStats)
+                    {
+                        nextStats = Time.unscaledTime + 0.1f;
+                        ReadRoundStats();
+                    }
+                }
+            }
+            else if (latest != null)
             {
                 lastPosition = GlobalPositionExtensions.GlobalPosition(latest.transform);
                 Vector3 velocity = latest.rb != null ? latest.rb.linearVelocity : Vector3.zero;
@@ -190,6 +477,7 @@ namespace NOMunitionCam
                     // Fall back to the way it points if there is no usable velocity.
                     Vector3 direction = velocity.sqrMagnitude > 25f ? velocity.normalized : latest.transform.forward;
                     heading = Vector3.Slerp(heading, direction, 1f - Mathf.Exp(-8f * Time.deltaTime));
+                    flatHeading = Flatten(heading, flatHeading);
                 }
                 if (Time.unscaledTime >= nextStats && !latest.disabled)
                 {
@@ -198,7 +486,7 @@ namespace NOMunitionCam
                 }
             }
 
-            if (latest == null || latest.disabled)
+            if (!Flying())
             {
                 impacted = true;
                 impactTime = Time.time;
@@ -243,13 +531,22 @@ namespace NOMunitionCam
 
         private static bool KeyPressed()
         {
-            return Key.Value.MainKey != KeyCode.None && Input.GetKeyDown(Key.Value.MainKey) && KeyHeld();
+            return Pressed(Key.Value);
+        }
+
+        private static bool Pressed(KeyboardShortcut shortcut)
+        {
+            return shortcut.MainKey != KeyCode.None && Input.GetKeyDown(shortcut.MainKey) && Held(shortcut);
         }
 
         // Not KeyboardShortcut.IsPressed(): that fails while other keys, such as flight controls, are held.
         private static bool KeyHeld()
         {
-            KeyboardShortcut shortcut = Key.Value;
+            return Held(Key.Value);
+        }
+
+        private static bool Held(KeyboardShortcut shortcut)
+        {
             if (shortcut.MainKey == KeyCode.None || !Input.GetKey(shortcut.MainKey)) return false;
             foreach (KeyCode modifier in shortcut.Modifiers)
                 if (!Input.GetKey(modifier)) return false;
@@ -263,13 +560,16 @@ namespace NOMunitionCam
             {
                 Watching = true;
                 nextCanvasScan = 0f;
+                // Mouse steering is paused so the mouse can move the camera without flying the aircraft.
+                savedMouseSteering = PlayerSettings.virtualJoystickEnabled;
+                PlayerSettings.virtualJoystickEnabled = false;
             }
 
             if (Time.unscaledTime >= nextCanvasScan)
             {
                 nextCanvasScan = Time.unscaledTime + 0.1f;
                 foreach (Canvas canvas in FindObjectsByType<Canvas>(FindObjectsSortMode.None))
-                    if (canvas.enabled) hidden.Add(canvas);
+                    if (canvas.enabled && canvas != overlay) hidden.Add(canvas);
             }
             foreach (Canvas canvas in hidden)
                 if (canvas != null) canvas.enabled = false;
@@ -292,8 +592,11 @@ namespace NOMunitionCam
         private void StopWatching()
         {
             RestoreCamera();
+            if (overlay != null) overlay.enabled = false;
+            distanceSet = false;
             if (!Watching) return;
             Watching = false;
+            PlayerSettings.virtualJoystickEnabled = savedMouseSteering;
 
             foreach (Canvas canvas in hidden)
                 if (canvas != null) canvas.enabled = true;
@@ -313,6 +616,28 @@ namespace NOMunitionCam
             }
             disabledCockpitCamera = null;
             exteriorShownOn = null;
+        }
+
+        // Same view controls and sensitivity as the game's own external camera; the wheel zooms.
+        private void Orbit()
+        {
+            EaseDistance();
+            if (!Cursor.visible && GameManager.playerInput != null)
+            {
+                float turn = 90f * PlayerSettings.viewSensitivity * Time.unscaledDeltaTime;
+                orbitYaw = Mathf.Repeat(orbitYaw + GameManager.playerInput.GetAxis("Pan View") * turn, 360f);
+                float tilt = GameManager.playerInput.GetAxis("Tilt View") * turn;
+                orbitPitch = Mathf.Clamp(orbitPitch + (PlayerSettings.viewInvertPitch ? -tilt : tilt), -85f, 85f);
+            }
+            float wheel = Input.GetAxis("Mouse ScrollWheel");
+            if (wheel != 0f) zoom = Mathf.Clamp(zoom * Mathf.Exp(-2f * wheel), 0.4f, 25f);
+        }
+
+        private static Vector3 Flatten(Vector3 direction, Vector3 fallback)
+        {
+            Vector3 flat = Vector3.ProjectOnPlane(direction, Vector3.up);
+            // Keep the previous one when diving or climbing almost vertically, so the camera does not spin.
+            return flat.sqrMagnitude > 0.04f ? flat.normalized : fallback;
         }
 
         private static void ShowPilots(Aircraft aircraft, bool visible)
@@ -336,38 +661,30 @@ namespace NOMunitionCam
             savedMask = camera.cullingMask;
             moved = camera;
 
+            Vector3 target, position;
+            CameraPose(out target, out position);
+
+            view.position = position;
+            view.rotation = Quaternion.LookRotation(target - position, Vector3.up);
+            camera.fieldOfView = FieldOfView.Value;
+            camera.cullingMask = savedMask & ~(1 << PhysicsLayers.HUD);
+        }
+
+        private void CameraPose(out Vector3 target, out Vector3 position)
+        {
             // While flying, follow the drawn (interpolated) position of the munition.
-            Vector3 target = !impacted && latest != null
-                ? latest.transform.position
+            target = !impacted && Flying()
+                ? ShotPosition()
                 : GlobalPositionExtensions.ToLocalPosition(lastPosition);
 
-            Vector3 flat = Vector3.ProjectOnPlane(heading, Vector3.up);
-            flat = flat.sqrMagnitude > 0.001f ? flat.normalized : Vector3.forward;
-
-            Vector3 position, lookAt;
-            if (impacted)
-            {
-                // Pull back and up so the explosion is in frame; bigger warheads need more room.
-                float distance = Mathf.Clamp(size * 25f, 80f, 250f);
-                if (latest != null) distance = Mathf.Max(distance, Mathf.Clamp(Mathf.Pow(Mathf.Max(0f, latest.GetYield()), 0.33f) * 12f, 80f, 6000f));
-                position = target - flat * distance + Vector3.up * distance * 0.4f;
-                lookAt = target;
-            }
-            else
-            {
-                position = target - heading * (size * 3f) + Vector3.up * (size * 0.6f);
-                lookAt = target + heading * (size * 4f);
-            }
+            float distance = CameraDistance();
+            Quaternion orbit = Quaternion.LookRotation(flatHeading, Vector3.up) * Quaternion.Euler(orbitPitch, orbitYaw, 0f);
+            position = target - orbit * Vector3.forward * distance;
 
             // Stay out of hills and buildings.
             RaycastHit hit;
             if (Physics.Linecast(target + Vector3.up * 1f, position, out hit, PhysicsLayers.StaticsMask, QueryTriggerInteraction.Ignore))
                 position = hit.point + hit.normal * 1f;
-
-            view.position = position;
-            view.rotation = Quaternion.LookRotation(lookAt - position, Vector3.up);
-            camera.fieldOfView = FieldOfView.Value;
-            camera.cullingMask = savedMask & ~(1 << PhysicsLayers.HUD);
         }
 
         private void AfterRender(ScriptableRenderContext context, Camera camera)
@@ -383,6 +700,34 @@ namespace NOMunitionCam
             moved.fieldOfView = savedFov;
             moved.cullingMask = savedMask;
             moved = null;
+        }
+
+        // Where the camera wants to be, before the player's own zoom.
+        private float WantedDistance()
+        {
+            if (!impacted) return size * 3.5f;
+            // Further back so the explosion is in frame; bigger warheads need more room.
+            return Mathf.Max(Mathf.Clamp(size * 25f, 80f, 250f),
+                Mathf.Clamp(Mathf.Pow(Mathf.Max(0f, blastYield), 0.33f) * 12f, 80f, 6000f));
+        }
+
+        // Eases towards the wanted distance. Worked on a logarithmic scale, so going from metres to
+        // kilometres looks even all the way.
+        private void EaseDistance()
+        {
+            float wanted = Mathf.Log(WantedDistance());
+            if (!distanceSet || !SmoothZoom.Value)
+            {
+                distanceSet = true;
+                easedDistance = wanted;
+                easeSpeed = 0f;
+            }
+            else easedDistance = Mathf.SmoothDamp(easedDistance, wanted, ref easeSpeed, 0.25f, Mathf.Infinity, Time.unscaledDeltaTime);
+        }
+
+        private float CameraDistance()
+        {
+            return Mathf.Exp(easedDistance) * zoom;
         }
 
         private static float MeasureSize(Missile missile)
@@ -412,11 +757,13 @@ namespace NOMunitionCam
             rows.Add(Row("Seeker", Text(missile.GetSeekerType())));
 
             Unit target;
+            targetUnit = null;
             if (UnitRegistry.TryGetUnit(missile.targetID, out target) && target != null)
             {
+                targetUnit = target;
                 rows.Add(Row("Target", Text(target.definition != null ? target.definition.unitName : target.unitName)));
                 rows.Add(Row("To target", UnitConverter.DistanceReading(Vector3.Distance(position, target.transform.position))));
-                rows.Add(Row("ETA", TimeToTarget(missile, target)));
+                rows.Add(Row("ETA", TimeToTarget(position, missile.rb != null ? missile.rb.linearVelocity : Vector3.zero, target)));
             }
             else
             {
@@ -432,18 +779,52 @@ namespace NOMunitionCam
             rows.Add(Row("Flight time", (Time.timeSinceLevelLoad - launchTime).ToString("0.0") + " s"));
 
             float yield = missile.GetYield();
-            if (yield > 0f) rows.Add(Row("Warhead", UnitConverter.YieldReading(yield)));
+            blastYield = yield;
+            if (yield > 0f) rows.Add(Row("Yield", Yield(ListedYield(title, yield))));
             float pierce = missile.GetPierce();
             if (pierce > 0f) rows.Add(Row("Penetration", pierce.ToString("0")));
             rows.Add(Row("Mass", UnitConverter.WeightReading(missile.GetMass())));
         }
 
+        private void ReadRoundStats()
+        {
+            Vector3 position = ShotPosition();
+
+            rows.Clear();
+            rows.Add(Row("Status", "In flight"));
+
+            targetUnit = round.target;
+            if (targetUnit != null)
+            {
+                Unit target = targetUnit;
+                rows.Add(Row("Target", Text(target.definition != null ? target.definition.unitName : target.unitName)));
+                rows.Add(Row("To target", UnitConverter.DistanceReading(Vector3.Distance(position, target.transform.position))));
+                rows.Add(Row("ETA", TimeToTarget(position, round.velocity, target)));
+            }
+            else
+            {
+                rows.Add(Row("Target", "None"));
+                rows.Add(Row("To target", "-"));
+                rows.Add(Row("ETA", "-"));
+            }
+
+            rows.Add(Row("Speed", UnitConverter.SpeedReading(round.velocity.magnitude)));
+            rows.Add(Row("Altitude", UnitConverter.AltitudeReading(GlobalPositionExtensions.ToGlobalPosition(position).y)));
+            if (launcher != null)
+                rows.Add(Row("From you", UnitConverter.DistanceReading(Vector3.Distance(position, launcher.transform.position))));
+            rows.Add(Row("Flight time", (Time.timeSinceLevelLoad - launchTime).ToString("0.0") + " s"));
+            if (roundInfo != null)
+            {
+                if (roundInfo.pierceDamage > 0f) rows.Add(Row("Penetration", roundInfo.pierceDamage.ToString("0")));
+                if (roundInfo.massPerRound > 0f) rows.Add(Row("Mass", UnitConverter.WeightReading(roundInfo.massPerRound)));
+            }
+        }
+
         // Distance divided by how fast the gap is closing right now, so it is an estimate
         // that changes as the munition speeds up, slows down or turns.
-        private static string TimeToTarget(Missile missile, Unit target)
+        private static string TimeToTarget(Vector3 position, Vector3 own, Unit target)
         {
-            Vector3 gap = target.transform.position - missile.transform.position;
-            Vector3 own = missile.rb != null ? missile.rb.linearVelocity : Vector3.zero;
+            Vector3 gap = target.transform.position - position;
             Vector3 theirs = target.rb != null ? target.rb.linearVelocity : Vector3.zero;
             float closing = Vector3.Dot(own - theirs, gap.normalized);
             if (closing < 1f) return "-";
@@ -453,57 +834,229 @@ namespace NOMunitionCam
             return seconds.ToString("0.0") + " s";
         }
 
+        // Modded weapons whose reported yield differs from the one their author lists, in kilograms.
+        private static float ListedYield(string weapon, float reported)
+        {
+            // Aryx's Weaponry Pack: GSB-N Repentance is listed as 3 Mt but reports 300 kt.
+            if (weapon != null && weapon.IndexOf("Repentance", StringComparison.OrdinalIgnoreCase) >= 0) return 3e9f;
+            return reported;
+        }
+
+        // The yield is in kilograms. The game's own reading only switches to kt from 10 kt upwards.
+        private static string Yield(float kilograms)
+        {
+            if (kilograms >= 1e9f) return (kilograms / 1e9f).ToString("0.#") + "Mt";
+            if (kilograms >= 1e6f) return (kilograms / 1e6f).ToString("0.#") + "kt";
+            return UnitConverter.YieldReading(kilograms);
+        }
+
         private static string Text(string value)
         {
             return string.IsNullOrEmpty(value) ? "-" : value;
         }
 
-        private void BuildStyles()
+        // Same green as the flight HUD symbols.
+        private static Color HudColour()
         {
-            if (panelTexture == null)
-            {
-                panelTexture = new Texture2D(1, 1) { hideFlags = HideFlags.HideAndDontSave };
-                panelTexture.SetPixel(0, 0, new Color(0.83f, 0.83f, 0.83f, 1f));
-                panelTexture.Apply();
-            }
-            if (titleStyle != null && styleHeight == Screen.height) return;
-            styleHeight = Screen.height;
-            float scale = Screen.height / 1080f;
-            var ink = new Color(0.08f, 0.08f, 0.08f);
-            labelStyle = new GUIStyle(GUI.skin.label) { fontSize = Mathf.RoundToInt(17 * scale), wordWrap = false, clipping = TextClipping.Clip };
-            labelStyle.padding = new RectOffset(0, 0, 0, 0);
-            labelStyle.normal.textColor = ink;
-            valueStyle = new GUIStyle(labelStyle) { alignment = TextAnchor.UpperRight, fontStyle = FontStyle.Bold };
-            titleStyle = new GUIStyle(labelStyle) { fontSize = Mathf.RoundToInt(20 * scale), fontStyle = FontStyle.Bold };
+            FlightHud hud = SceneSingleton<FlightHud>.i;
+            Color colour = hud != null && hud.waterline != null
+                ? hud.waterline.color
+                : new Color(PlayerSettings.hudColorR / 255f, PlayerSettings.hudColorG / 255f, PlayerSettings.hudColorB / 255f);
+            colour.a = 1f;
+            return colour;
         }
 
-        private void OnGUI()
+        private void BuildMarker()
         {
-            if (!Watching || !ShowPanel.Value || Event.current.type != EventType.Repaint) return;
+            var root = new GameObject("NOMunitionCam HUD", typeof(RectTransform));
+            root.transform.SetParent(transform, false);
+            overlay = root.AddComponent<Canvas>();
+            overlay.renderMode = RenderMode.ScreenSpaceOverlay;
+            overlay.sortingOrder = 30000;
 
-            bool showName = ShowStat["Name"].Value;
-            List<KeyValuePair<string, string>> visible = rows.FindAll(row => ShowStat[row.Key].Value);
-            if (!showName && visible.Count == 0) return;
-            BuildStyles();
+            edges = NewBox();
+            targetEdges = NewBox();
+            ownEdges = NewBox();
+            readingsText = NewText(TextAlignmentOptions.Left, new Vector2(0f, 0.5f));
+            rangeText = NewText(TextAlignmentOptions.Top, new Vector2(0.5f, 1f));
+            ownRangeText = NewText(TextAlignmentOptions.Top, new Vector2(0.5f, 1f));
+        }
+
+        private RectTransform[] NewBox()
+        {
+            var box = new RectTransform[4];
+            for (int i = 0; i < box.Length; i++)
+            {
+                var edge = new GameObject("Edge", typeof(RectTransform)).AddComponent<Image>();
+                edge.raycastTarget = false;
+                box[i] = Centred(edge.rectTransform, new Vector2(0.5f, 0.5f));
+            }
+            return box;
+        }
+
+        private static void DrawBox(RectTransform[] edges, Vector2 centre, float size, float thick, Color colour)
+        {
+            float half = size * 0.5f;
+            Place(edges[0], centre.x, centre.y + half, size + thick, thick);
+            Place(edges[1], centre.x, centre.y - half, size + thick, thick);
+            Place(edges[2], centre.x - half, centre.y, thick, size);
+            Place(edges[3], centre.x + half, centre.y, thick, size);
+            foreach (RectTransform edge in edges)
+                edge.GetComponent<Image>().color = colour;
+        }
+
+        // Red box on the target (blue if friendly, grey if neutral), pinned to the edge of the screen when it is out of view.
+        private void DrawTarget(float s, float thick)
+        {
+            GlobalPosition known = default(GlobalPosition);
+            bool show = ShowTargetBox.Value && targetUnit != null && launcher != null && launcher.NetworkHQ != null;
+            bool neutral = show && targetUnit.NetworkHQ == null;
+            // Neutral units are not tracked, so use where they are. For others, only where your side
+            // believes they are, the same as the game's own markers.
+            if (neutral) known = GlobalPositionExtensions.GlobalPosition(targetUnit.transform);
+            else if (show) show = launcher.NetworkHQ.TryGetKnownPosition(targetUnit, out known);
+            foreach (RectTransform edge in targetEdges)
+                edge.gameObject.SetActive(show);
+            rangeText.gameObject.SetActive(show);
+            if (!show) return;
+
+            float box = 44f * s;
+            Vector2 at = ScreenPlace(GlobalPositionExtensions.ToLocalPosition(known), box);
+
+            bool friendly = targetUnit.NetworkHQ == launcher.NetworkHQ;
+            Color mark = neutral ? new Color(0.65f, 0.65f, 0.65f, 1f)
+                : friendly ? new Color(0.2f, 0.55f, 1f, 1f) : new Color(1f, 0.15f, 0.1f, 1f);
+            DrawBox(targetEdges, at, box, thick, mark);
+            SetText(rangeText, Value("To target") ?? "", 20f * s, mark, at.x, at.y - box * 0.5f - 4f * s, 400f * s, 28f * s);
+        }
+
+        // Where a point in the world falls on screen, measured from the centre and kept on screen.
+        private Vector2 ScreenPlace(Vector3 point, float box)
+        {
+            Vector3 centre, position;
+            CameraPose(out centre, out position);
+            Vector3 local = Quaternion.Inverse(Quaternion.LookRotation(centre - position, Vector3.up)) * (point - position);
+
+            float angle = Mathf.Tan(FieldOfView.Value * 0.5f * Mathf.Deg2Rad);
+            float focal = Screen.height * 0.5f / angle;
+            var limit = new Vector2(Screen.width * 0.5f - box, Screen.height * 0.5f - box * 1.5f);
+            var at = new Vector2(local.x, local.y) * (focal / Mathf.Max(Mathf.Abs(local.z), 0.01f));
+            bool behind = local.z <= 0f;
+            if (behind && at.sqrMagnitude < 1f) at = Vector2.down;
+            float over = Mathf.Max(Mathf.Abs(at.x) / limit.x, Mathf.Abs(at.y) / limit.y);
+            if (behind || over > 1f) at /= Mathf.Max(over, 0.0001f);
+            return at;
+        }
+
+        // Purple box on your own aircraft, with how far the munition is from it.
+        private void DrawAircraft(float s, float thick)
+        {
+            bool show = ShowAircraftBox.Value && launcher != null;
+            foreach (RectTransform edge in ownEdges)
+                edge.gameObject.SetActive(show);
+            ownRangeText.gameObject.SetActive(show);
+            if (!show) return;
+
+            Vector3 centre, position;
+            CameraPose(out centre, out position);
+            float box = 44f * s;
+            Vector2 at = ScreenPlace(launcher.transform.position, box);
+            var purple = new Color(0.72f, 0.35f, 1f, 1f);
+            DrawBox(ownEdges, at, box, thick, purple);
+            // Follows the "From you" stat setting, as the target's distance follows "To target".
+            string distance = ShowStat["From you"].Value
+                ? UnitConverter.DistanceReading(Vector3.Distance(centre, launcher.transform.position)) : "";
+            SetText(ownRangeText, distance, 20f * s, purple, at.x, at.y - box * 0.5f - 4f * s, 400f * s, 28f * s);
+        }
+
+        private RectTransform Centred(RectTransform rect, Vector2 pivot)
+        {
+            rect.SetParent(overlay.transform, false);
+            rect.anchorMin = rect.anchorMax = new Vector2(0.5f, 0.5f);
+            rect.pivot = pivot;
+            return rect;
+        }
+
+        private TextMeshProUGUI NewText(TextAlignmentOptions alignment, Vector2 pivot)
+        {
+            var text = new GameObject("Text", typeof(RectTransform)).AddComponent<TextMeshProUGUI>();
+            Centred(text.rectTransform, pivot);
+            text.alignment = alignment;
+            text.textWrappingMode = TextWrappingModes.NoWrap;
+            text.overflowMode = TextOverflowModes.Overflow;
+            text.richText = false;
+            text.raycastTarget = false;
+            return text;
+        }
+
+        // Use the font and text material of the game's own target readout.
+        private void CopyHudFont(TextMeshProUGUI text)
+        {
+            CombatHUD hud = SceneSingleton<CombatHUD>.i;
+            if (hud == null) return;
+            TextMeshProUGUI source = HudTargetInfo(hud);
+            if (source == null || source.font == null || text.font == source.font) return;
+            text.font = source.font;
+            text.fontSharedMaterial = source.fontSharedMaterial;
+            text.fontStyle = source.fontStyle;
+        }
+
+        private static readonly AccessTools.FieldRef<CombatHUD, TextMeshProUGUI> HudTargetInfo =
+            AccessTools.FieldRefAccess<CombatHUD, TextMeshProUGUI>("targetInfo");
+
+        private string Value(string stat)
+        {
+            if (!ShowStat[stat].Value) return null;
+            if (stat == "Name") return title;
+            foreach (KeyValuePair<string, string> row in rows)
+                // ETA stays on the list as "-"; other readings with nothing to show are left out.
+                if (row.Key == stat) return row.Value == "-" && stat != "ETA" ? null : row.Value;
+            return null;
+        }
+
+        // A HUD marker around the munition with readings to the right, and a red one on its target.
+        private void DrawMarker()
+        {
+            if (overlay == null) BuildMarker();
+            overlay.enabled = true;
 
             float s = Screen.height / 1080f;
-            float width = 340f * s, pad = 14f * s, line = 25f * s, head = showName ? 34f * s : 0f;
-            float height = pad * 2 + head + line * visible.Count;
-            var panel = new Rect(24f * s, Screen.height - height - 24f * s, width, height);
-            Color previous = GUI.color;
-            GUI.color = new Color(previous.r, previous.g, previous.b, PanelOpacity.Value);
-            GUI.DrawTexture(panel, panelTexture);
-            GUI.color = previous;
+            Color colour = HudColour();
 
-            float x = panel.x + pad, y = panel.y + pad, inner = width - pad * 2;
-            if (showName) GUI.Label(new Rect(x, y, inner, head), title, titleStyle);
-            y += head;
-            foreach (KeyValuePair<string, string> row in visible)
+            // The camera looks straight at the munition, so the box sits in the middle and grows as you zoom in.
+            float angle = Mathf.Tan(FieldOfView.Value * 0.5f * Mathf.Deg2Rad);
+            float box = Mathf.Clamp(size * 1.1f / (CameraDistance() * angle) * Screen.height * 0.5f, 48f * s, 360f * s);
+            float half = box * 0.5f, thick = Mathf.Max(1f, Mathf.Round(2f * s)), gap = 8f * s;
+            DrawBox(edges, Vector2.zero, box, thick, colour);
+            foreach (RectTransform edge in edges)
+                edge.gameObject.SetActive(ShowMunitionBox.Value);
+
+            var lines = new List<string>();
+            for (int i = 0; i < Readings.GetLength(0); i++)
             {
-                GUI.Label(new Rect(x, y, inner, line), row.Key, labelStyle);
-                GUI.Label(new Rect(x + inner * 0.34f, y, inner * 0.66f, line), row.Value, valueStyle);
-                y += line;
+                string value = Value(Readings[i, 0]);
+                if (value == null) continue;
+                lines.Add(Readings[i, 1] + value);
             }
+
+            SetText(readingsText, ShowPanel.Value ? string.Join("\n", lines.ToArray()) : "", 18f * s, colour, half + gap * 1.5f, 0f, 400f * s, 300f * s);
+            DrawAircraft(s, thick);
+            DrawTarget(s, thick);
+        }
+
+        private static void Place(RectTransform rect, float x, float y, float width, float height)
+        {
+            rect.anchoredPosition = new Vector2(x, y);
+            rect.sizeDelta = new Vector2(width, height);
+        }
+
+        private void SetText(TextMeshProUGUI text, string value, float fontSize, Color colour, float x, float y, float width, float height)
+        {
+            CopyHudFont(text);
+            text.fontSize = fontSize;
+            text.color = colour;
+            text.text = value;
+            Place(text.rectTransform, x, y, width, height);
         }
     }
 }
