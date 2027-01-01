@@ -7,21 +7,28 @@ using HarmonyLib;
 using NuclearOption.PhysicalHUD.Rendering;
 using UnityEngine;
 using UnityEngine.Rendering;
+using System.Reflection;
 using TMPro;
 using UnityEngine.UI;
 
 namespace NOMunitionCam
 {
-    [BepInPlugin("nomunitioncam", "NOMunitionCam", "2.0")]
+    [BepInPlugin("nomunitioncam", "NOMunitionCam", "2.0.2")]
     public class Plugin : BaseUnityPlugin
     {
         internal static ManualLogSource Log;
+
+        // Runs after every plugin has loaded, so optional mods can be looked up without depending on them.
+        private void Start()
+        {
+            BetterHudCompat.Apply(new Harmony("nomunitioncam"));
+        }
 
         private void Awake()
         {
             Log = Logger;
             MunitionCam.Key = Config.Bind("Controls", "WatchKey", new KeyboardShortcut(KeyCode.J),
-                "Watches the last munition you fired (cockpit view only).");
+                "Watches the last munition you fired (cockpit and external views).");
             MunitionCam.ToggleMode = Config.Bind("Controls", "ToggleMode", false,
                 "false: hold the key to watch. true: press once to watch, press again to return.");
             MunitionCam.SwapKey = Config.Bind("Controls", "SwapKey", KeyboardShortcut.Empty,
@@ -59,6 +66,7 @@ namespace NOMunitionCam
             harmony.PatchAll(typeof(LaunchPatch));
             harmony.PatchAll(typeof(HudGlowPatch));
             harmony.PatchAll(typeof(HeadLookPatch));
+            harmony.PatchAll(typeof(ExternalViewPatch));
             harmony.PatchAll(typeof(GunRoundPatch));
 
             // A separate object, so the camera keeps working whatever happens to the plugin's own object.
@@ -66,7 +74,7 @@ namespace NOMunitionCam
             DontDestroyOnLoad(host);
             host.hideFlags = HideFlags.HideAndDontSave;
             host.AddComponent<MunitionCam>();
-            Log.LogInfo("NOMunitionCam 2.0 loaded.");
+            Log.LogInfo("NOMunitionCam 2.0.2 loaded.");
         }
     }
 
@@ -90,6 +98,38 @@ namespace NOMunitionCam
     internal static class HudGlowPatch
     {
         private static bool Prefix()
+        {
+            return !MunitionCam.Watching;
+        }
+    }
+
+    // BetterHUD draws a dark halo behind HUD elements in its own render pass, which hiding the HUD canvases
+    // does not affect. If BetterHUD is installed, that pass is not queued while a munition is being watched.
+    internal static class BetterHudCompat
+    {
+        internal static void Apply(Harmony harmony)
+        {
+            var dimming = AccessTools.TypeByName("BetterHud.HudDimming");
+            if (dimming == null) return;
+
+            try
+            {
+                var begin = AccessTools.Method(dimming, "Begin");
+                if (begin == null)
+                {
+                    Plugin.Log.LogWarning("BetterHUD found, but its background dimming has changed; it will stay visible in munition view.");
+                    return;
+                }
+                harmony.Patch(begin, prefix: new HarmonyMethod(typeof(BetterHudCompat), nameof(SkipWhileWatching)));
+                Plugin.Log.LogInfo("BetterHUD found; its background dimming is hidden in munition view.");
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogWarning("Could not hook BetterHUD's background dimming: " + e.Message);
+            }
+        }
+
+        private static bool SkipWhileWatching()
         {
             return !MunitionCam.Watching;
         }
@@ -170,6 +210,54 @@ namespace NOMunitionCam
             Pan(__instance) = __state.x;
             Tilt(__instance) = __state.y;
             Zoom(__instance) = __state.z;
+        }
+    }
+
+    // The same for the external views, so they are as you left them when you return.
+    [HarmonyPatch]
+    internal static class ExternalViewPatch
+    {
+        private static readonly Dictionary<Type, FieldInfo[]> Controls = new Dictionary<Type, FieldInfo[]>
+        {
+            { typeof(CameraOrbitState), Fields(typeof(CameraOrbitState), "panView", "tiltView", "viewDistAdjust", "zoomSpeed", "FOVAdjustment") },
+            { typeof(CameraChaseState), Fields(typeof(CameraChaseState), "viewDistAdjust", "zoomSpeed", "FOVAdjustment") },
+            { typeof(CameraTVState), Fields(typeof(CameraTVState), "panTiltView", "desiredPanTiltView", "zoomSpeed", "FOVAdjustment") },
+            { typeof(CameraFreeState), Fields(typeof(CameraFreeState), "panView", "tiltView", "FOVAdjustment") }
+        };
+
+        private static FieldInfo[] Fields(Type type, params string[] names)
+        {
+            var found = new List<FieldInfo>();
+            foreach (string name in names)
+            {
+                FieldInfo field = AccessTools.Field(type, name);
+                if (field != null) found.Add(field);
+            }
+            return found.ToArray();
+        }
+
+        private static IEnumerable<MethodBase> TargetMethods()
+        {
+            yield return AccessTools.Method(typeof(CameraOrbitState), "Inputs");
+            yield return AccessTools.Method(typeof(CameraChaseState), "UpdateState");
+            yield return AccessTools.Method(typeof(CameraTVState), "UpdateState");
+            yield return AccessTools.Method(typeof(CameraFreeState), "UpdateState");
+        }
+
+        private static void Prefix(object __instance, out object[] __state)
+        {
+            __state = null;
+            FieldInfo[] fields;
+            if (!MunitionCam.Watching || !Controls.TryGetValue(__instance.GetType(), out fields)) return;
+            __state = new object[fields.Length];
+            for (int i = 0; i < fields.Length; i++) __state[i] = fields[i].GetValue(__instance);
+        }
+
+        private static void Postfix(object __instance, object[] __state)
+        {
+            if (__state == null) return;
+            FieldInfo[] fields = Controls[__instance.GetType()];
+            for (int i = 0; i < fields.Length; i++) fields[i].SetValue(__instance, __state[i]);
         }
     }
 
@@ -526,7 +614,15 @@ namespace NOMunitionCam
 
             CameraStateManager cameras = SceneSingleton<CameraStateManager>.i;
             return cameras != null && cameras.mainCamera != null
-                && cameras.currentState == cameras.cockpitState && cameras.followingUnit == mine;
+                && FlyingView(cameras) && cameras.followingUnit == mine;
+        }
+
+        // The cockpit and the views that look at your own aircraft from outside.
+        private static bool FlyingView(CameraStateManager cameras)
+        {
+            CameraBaseState view = cameras.currentState;
+            return view == cameras.cockpitState || view == cameras.orbitState || view == cameras.chaseState
+                || view == cameras.TVState || view == cameras.relativeState || view == cameras.freeState;
         }
 
         private static bool KeyPressed()
@@ -552,6 +648,8 @@ namespace NOMunitionCam
                 if (!Input.GetKey(modifier)) return false;
             return true;
         }
+
+        private CameraBaseState watchedView;
 
         private void KeepHudHidden()
         {
@@ -579,6 +677,13 @@ namespace NOMunitionCam
             {
                 cockpit.enabled = false;
                 disabledCockpitCamera = cockpit;
+            }
+
+            // Changing view resets what the game shows of your aircraft, so apply it again.
+            if (cameras.currentState != watchedView)
+            {
+                watchedView = cameras.currentState;
+                exteriorShownOn = null;
             }
 
             if (exteriorShownOn == null)
@@ -616,6 +721,7 @@ namespace NOMunitionCam
             }
             disabledCockpitCamera = null;
             exteriorShownOn = null;
+            watchedView = null;
         }
 
         // Same view controls and sensitivity as the game's own external camera; the wheel zooms.
